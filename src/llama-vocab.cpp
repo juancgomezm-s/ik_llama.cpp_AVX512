@@ -2091,6 +2091,11 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
                     tokenizer_pre == "qwen35") {
                 pre_type = LLAMA_VOCAB_PRE_TYPE_QWEN35;
                 clean_spaces = false;
+            } else if (
+                    tokenizer_pre == "qwen4") {
+                pre_type = LLAMA_VOCAB_PRE_TYPE_QWEN35;
+                clean_spaces = false;
+                ignore_merges = true;
             } else if (tokenizer_pre == "raon") {
                 pre_type = LLAMA_VOCAB_PRE_TYPE_RAON;
                 clean_spaces = false;
@@ -2173,6 +2178,9 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
                 tokenizer_pre == "kanana2") {
                 pre_type = LLAMA_VOCAB_PRE_TYPE_GPT4O;
                 clean_spaces = false;
+                if (tokenizer_pre == "inkling2") {
+                    ignore_merges = true;
+                }
             } else if (
                 tokenizer_pre == "tiny_aya") {
                 pre_type = LLAMA_VOCAB_PRE_TYPE_TINY_AYA;

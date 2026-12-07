@@ -2,6 +2,7 @@
 #include "llama-hparams.h"
 #include "llama-model-loader.h"
 #include "llama-model.h"
+#include "llama-spec-features-dflash.h"
 
 #include <algorithm>
 #include <cmath>
@@ -105,10 +106,12 @@ static bool load_dflash_target_layer_ids(
     return true;
 }
 
-static void llama_hparams_normalize_dflash_target_layer_ids(llama_hparams & hparams, const char * model_kind) {
+static void llama_hparams_normalize_dflash_target_layer_ids(llama_hparams & hparams, [[maybe_unused]] const char * model_kind) {
     for (uint32_t i = 0; i < hparams.dflash_n_target_layers; ++i) {
         if (hparams.dflash_target_layer_ids[i] == 0) {
-            throw std::runtime_error(format("%s: target_layers must use one-based IDs", model_kind));
+            // 0 marks the final output norm rather than an execution layer
+            hparams.dflash_target_layer_ids[i] = (uint32_t) LLAMA_DFLASH_FINAL_LAYER_ID;
+            continue;
         }
         --hparams.dflash_target_layer_ids[i];
     }
@@ -165,14 +168,17 @@ void llm_load_hparams(
     // get hparams kv
     ml.get_key(LLM_KV_VOCAB_SIZE, hparams.n_vocab, false) || ml.get_arr_n(LLM_KV_TOKENIZER_LIST, hparams.n_vocab, !ignore_vocab);
 
-    if (model.arch == LLM_ARCH_INKLING2_LOOP) {
-        if (hparams.n_layer > LLAMA_MAX_LAYERS) {
-            throw std::runtime_error("Inkling block count exceeds the supported layer count");
-        }
-        hparams.n_vocab_model = hparams.n_vocab;
-        ml.get_key(LLM_KV_VOCAB_SIZE_UNPADDED, hparams.n_vocab);
-        if (!hparams.n_vocab || hparams.n_vocab > hparams.n_vocab_model) {
-            throw std::runtime_error("invalid Inkling unpadded vocabulary size");
+    if (model.arch == LLM_ARCH_INKLING2_LOOP && hparams.n_layer > LLAMA_MAX_LAYERS) {
+        throw std::runtime_error("Inkling block count exceeds the supported layer count");
+    }
+    if (model.arch == LLM_ARCH_DFLASH2 || model.arch == LLM_ARCH_INKLING2_LOOP) {
+        uint32_t valid_vocab;
+        if (ml.get_key(LLM_KV_VOCAB_SIZE_UNPADDED, valid_vocab, model.arch == LLM_ARCH_INKLING2_LOOP)) {
+            if (valid_vocab == 0 || valid_vocab > hparams.n_vocab) {
+                throw std::runtime_error("invalid unpadded vocabulary size");
+            }
+            hparams.n_vocab_model = hparams.n_vocab;
+            hparams.n_vocab = valid_vocab;
         }
     }
 
@@ -982,13 +988,18 @@ void llm_load_hparams(
                     throw std::runtime_error("qwen4exp: nextn_predict_layers must be smaller than block_count");
                 }
 
+                ml.get_key(LLM_KV_SSM_OUTPUT_GATE_SILU, hparams.ssm_output_gate_silu, false);
                 {
+                    std::array<int32_t, LLAMA_MAX_LAYERS> recr{};
+                    const bool has_recr = ml.get_key_or_arr(LLM_KV_ATTENTION_RECURRENT_LAYERS, recr, hparams.n_layer, false);
                     uint32_t full_attn_interval = 4;
-                    ml.get_key(LLM_KV_FULL_ATTENTION_INTERVAL, full_attn_interval, false);
-                    for (uint32_t i = 0; i < hparams.n_layer; ++i) {
-                        hparams.recurrent_layer_arr[i] = ((i + 1) % full_attn_interval != 0);
+                    if (!has_recr) {
+                        ml.get_key(LLM_KV_FULL_ATTENTION_INTERVAL, full_attn_interval, false);
                     }
-                    // the MTP tail is a full-attention (QSA) layer regardless of the interval pattern
+                    for (uint32_t i = 0; i < hparams.n_layer; ++i) {
+                        hparams.recurrent_layer_arr[i] = has_recr ? recr[i] != 0 : ((i + 1) % full_attn_interval != 0);
+                    }
+                    // the MTP tail is a full-attention (QSA) layer regardless of the layer pattern
                     for (uint32_t i = hparams.n_layer - hparams.nextn_predict_layers; i < hparams.n_layer; ++i) {
                         hparams.recurrent_layer_arr[i] = false;
                     }
@@ -1058,6 +1069,7 @@ void llm_load_hparams(
                 }
 
                 switch (hparams.n_layer - hparams.nextn_predict_layers) {
+                    case 40: model.type = hparams.n_expert > 0 ? e_model::MODEL_35B_A3B : e_model::MODEL_UNKNOWN; break;
                     case 48: model.type = e_model::MODEL_125B_A6B; break;
                     default: model.type = e_model::MODEL_UNKNOWN;
                 }
@@ -1124,6 +1136,28 @@ void llm_load_hparams(
                 ml.get_key(LLM_KV_HYPER_CONNECTION_COUNT,      hparams.dsv4_hc_mult, false);
                 ml.get_key(LLM_KV_HYPER_CONNECTION_EPSILON,    hparams.dsv4_hc_eps, false);
                 ml.get_key(LLM_KV_HYPER_CONNECTION_MAGNITUDE,  hparams.hc_magnitude, false);
+
+                // Optional reasoning-effort steering levels (absent from the preview).
+                ml.get_arr(LLM_KV_REASONING_EFFORT_LAYERS, model.reasoning_effort_layers, false);
+                ml.get_arr(LLM_KV_REASONING_EFFORT_NAMES,  model.reasoning_effort_names,  false);
+                ml.get_arr(LLM_KV_REASONING_EFFORT_ALPHA,  model.reasoning_effort_alphas, false);
+                ml.get_key(LLM_KV_REASONING_EFFORT_DEFAULT, model.reasoning_effort_default, false);
+                if (model.reasoning_effort_names.size() != model.reasoning_effort_alphas.size()) {
+                    LLAMA_LOG_WARN("%s: ignoring incomplete reasoning-effort metadata\n", __func__);
+                    model.reasoning_effort_names.clear();
+                    model.reasoning_effort_alphas.clear();
+                }
+                if (!model.reasoning_effort_names.empty()) {
+                    if (model.reasoning_effort_default.empty()) {
+                        model.reasoning_effort_default = "high";
+                    }
+                    for (size_t i = 0; i < model.reasoning_effort_names.size(); ++i) {
+                        if (model.reasoning_effort_names[i] == model.reasoning_effort_default) {
+                            model.reasoning_effort_default_alpha = model.reasoning_effort_alphas[i];
+                            break;
+                        }
+                    }
+                }
 
                 if (hparams.ssm_d_state == 0) {
                     hparams.ssm_d_state = 128;
@@ -2556,6 +2590,13 @@ void llm_load_hparams(
                 ml.get_key("dflash.conv_group_size",  hparams.dflash_conv_group_size);
                 ml.get_key("dflash.selector_rank",    hparams.dflash_selector_rank);
                 ml.get_key("dflash.selector_top_k",   hparams.dflash_selector_top_k);
+                std::string mode;
+                if (ml.get_key("dflash.selector_softcap_mode", mode, false)) {
+                    if (mode != "after_correction" && mode != "before_correction") {
+                        throw std::runtime_error("invalid DFlash2 selector_softcap_mode: " + mode);
+                    }
+                    hparams.dflash_softcap_after_correction = mode == "after_correction";
+                }
                 ml.get_key(LLM_KV_TOKENIZER_MASK_ID,       hparams.dflash_mask_token_id);
                 ml.get_key(LLM_KV_ATTENTION_CAUSAL,        hparams.causal_attn, false);
                 load_dflash_target_layer_ids(
@@ -2768,19 +2809,40 @@ void llm_load_hparams(
                     ml.get_key(LLM_KV_HASH_LAYER_COUNT, hparams.dsv4_hash_layer_count, false);
 
                     if (model.arch == LLM_ARCH_DEEPSEEK41) {
-                        ml.get_arr_n(LLM_KV_ENGRAM_LAYER_IDS, hparams.engram_n_layer);
+                        // Two layouts carry the same Engram values:
+                        //  - engram.*: per-layer engram_embd/engram_q/engram_k, pad_id already a compressed id
+                        //  - ple.* (unsloth's GGUFs): one shared per_layer_token_embd whose bucket offsets run on
+                        //    across the engram layers, a fused engram_gate (= q*k) per layer, key length in
+                        //    embedding_length_per_layer_input and engram.pad_token_id as a *token* id, which
+                        //    upstream llama.cpp maps through engram.token_map before hashing
+                        model.engram_ple_layout = !ml.get_arr_n(LLM_KV_ENGRAM_LAYER_IDS, hparams.engram_n_layer, false) &&
+                                                   ml.get_arr_n(LLM_KV_PLE_LAYERS,       hparams.engram_n_layer, false);
+                        const bool ple = model.engram_ple_layout;
+                        const llm_kv kv_layers = ple ? LLM_KV_PLE_LAYERS : LLM_KV_ENGRAM_LAYER_IDS;
+                        if (!ple) {
+                            ml.get_arr_n(LLM_KV_ENGRAM_LAYER_IDS, hparams.engram_n_layer); // required: reports the missing key
+                        }
                         if (hparams.engram_n_layer == 0 || hparams.engram_n_layer > LLAMA_MAX_LAYERS) {
                             throw std::runtime_error(format("DeepSeek-V4.1 engram layer count %u is out of range", hparams.engram_n_layer));
                         }
                         {
                             std::vector<uint32_t> ids;
-                            ml.get_arr(ml.llm_kv(LLM_KV_ENGRAM_LAYER_IDS), ids);
+                            ml.get_arr(ml.llm_kv(kv_layers), ids);
                             std::copy_n(ids.begin(), std::min<size_t>(ids.size(), LLAMA_MAX_LAYERS), hparams.engram_layer_ids.begin());
                         }
-                        ml.get_key(LLM_KV_ENGRAM_HEAD_COUNT,     hparams.engram_n_head);
-                        ml.get_key(LLM_KV_ENGRAM_KEY_LENGTH,     hparams.engram_key_length);
-                        ml.get_key(LLM_KV_ENGRAM_MAX_NGRAM_SIZE, hparams.engram_max_ngram_size);
-                        ml.get_key(LLM_KV_ENGRAM_PAD_ID,         model.engram_pad_id);
+                        uint32_t pad_token_id = 0;
+                        if (ple) {
+                            ml.get_key(LLM_KV_PLE_HEADS_PER_NGRAM,        hparams.engram_n_head);
+                            ml.get_key(LLM_KV_EMBEDDING_LENGTH_PER_LAYER, hparams.engram_key_length);
+                            ml.get_key(LLM_KV_PLE_NGRAM_SIZE,             hparams.engram_max_ngram_size);
+                            ml.get_key(LLM_KV_ENGRAM_PAD_TOKEN_ID,        pad_token_id);
+                            LLAMA_LOG_INFO("%s: DeepSeek-V4.1 engram: ple.* layout (shared table, fused gate)\n", __func__);
+                        } else {
+                            ml.get_key(LLM_KV_ENGRAM_HEAD_COUNT,     hparams.engram_n_head);
+                            ml.get_key(LLM_KV_ENGRAM_KEY_LENGTH,     hparams.engram_key_length);
+                            ml.get_key(LLM_KV_ENGRAM_MAX_NGRAM_SIZE, hparams.engram_max_ngram_size);
+                            ml.get_key(LLM_KV_ENGRAM_PAD_ID,         model.engram_pad_id);
+                        }
                         if (hparams.engram_n_head == 0 || hparams.engram_max_ngram_size < 2) {
                             throw std::runtime_error("DeepSeek-V4.1 engram needs at least one head and a 2-gram");
                         }
@@ -2789,10 +2851,18 @@ void llm_load_hparams(
                                 throw std::runtime_error(format("engram layer %u is out of range", hparams.engram_layer_ids[e]));
                             }
                         }
-                        ml.get_arr(ml.llm_kv(LLM_KV_ENGRAM_MULTIPLIERS), model.engram_multipliers);
-                        ml.get_arr(ml.llm_kv(LLM_KV_ENGRAM_PRIMES),      model.engram_primes);
-                        ml.get_arr(ml.llm_kv(LLM_KV_ENGRAM_OFFSETS),     model.engram_offsets);
-                        ml.get_arr(ml.llm_kv(LLM_KV_ENGRAM_TOKEN_MAP),   model.engram_token_map);
+                        ml.get_arr(ml.llm_kv(ple ? LLM_KV_PLE_LAYER_MULTIPLIERS : LLM_KV_ENGRAM_MULTIPLIERS), model.engram_multipliers);
+                        ml.get_arr(ml.llm_kv(ple ? LLM_KV_PLE_HEAD_VOCAB_SIZES  : LLM_KV_ENGRAM_PRIMES),      model.engram_primes);
+                        ml.get_arr(ml.llm_kv(ple ? LLM_KV_PLE_HEAD_OFFSETS      : LLM_KV_ENGRAM_OFFSETS),     model.engram_offsets);
+                        ml.get_arr(ml.llm_kv(LLM_KV_ENGRAM_TOKEN_MAP), model.engram_token_map);
+                        if (ple) {
+                            // the hash pads with a compressed id: map the pad token through the token map,
+                            // as upstream llama.cpp does (pad = engram_token_map[engram_pad_id])
+                            if (pad_token_id >= model.engram_token_map.size()) {
+                                throw std::runtime_error(format("engram pad token %u is outside the token map", pad_token_id));
+                            }
+                            model.engram_pad_id = model.engram_token_map[pad_token_id];
+                        }
                         const size_t n_bucket = (size_t) (hparams.engram_max_ngram_size - 1) * hparams.engram_n_head;
                         if (model.engram_multipliers.size() != (size_t) hparams.engram_n_layer * hparams.engram_max_ngram_size) {
                             throw std::runtime_error("engram multiplier count does not match layers * ngram size");

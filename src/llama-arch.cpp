@@ -136,6 +136,10 @@ const char * llama_model_arch_string(const struct llama_model * model) {
     return unknown;
 }
 
+bool llama_model_supports_reasoning_effort(const struct llama_model * model) {
+    return model && model->has_reasoning_effort_steering();
+}
+
 static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_GENERAL_TYPE,                  "general.type"                          },
     { LLM_KV_GENERAL_ARCHITECTURE,          "general.architecture"                  },
@@ -257,6 +261,10 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_HYPER_CONNECTION_EPSILON,          "%s.hyper_connection.epsilon"          },
     { LLM_KV_HYPER_CONNECTION_MAGNITUDE,        "%s.hyper_connection.magnitude"        },
     { LLM_KV_HYPER_CONNECTION_LOW_RANK,         "%s.hyper_connection.low_rank"         },
+    { LLM_KV_REASONING_EFFORT_LAYERS,           "%s.reasoning_effort.layers"           },
+    { LLM_KV_REASONING_EFFORT_NAMES,            "%s.reasoning_effort.names"            },
+    { LLM_KV_REASONING_EFFORT_ALPHA,            "%s.reasoning_effort.alpha"            },
+    { LLM_KV_REASONING_EFFORT_DEFAULT,          "%s.reasoning_effort.default"          },
     { LLM_KV_MHC_START,                         "%s.mhc.start"                         },
     { LLM_KV_MHC_END,                           "%s.mhc.end"                           },
     { LLM_KV_MHC_STREAMS,                       "%s.mhc.streams"                       },
@@ -286,6 +294,7 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_ENGRAM_OFFSETS,         "%s.engram.offsets" },
     { LLM_KV_ENGRAM_TOKEN_MAP,       "%s.engram.token_map" },
     { LLM_KV_ENGRAM_PAD_ID,          "%s.engram.pad_id" },
+    { LLM_KV_ENGRAM_PAD_TOKEN_ID,    "%s.engram.pad_token_id" },
     { LLM_KV_CANDIDATE_SOURCE_LAYER,         "%s.attention.candidate_source_layer_id" },
     { LLM_KV_CANDIDATE_BLOCK_SIZE,           "%s.attention.candidate_block_size"      },
     { LLM_KV_CANDIDATE_TOPK_BLOCKS,          "%s.attention.candidate_topk_blocks"     },
@@ -322,6 +331,7 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_SSM_STATE_SIZE,                "%s.ssm.state_size"     },
     { LLM_KV_SSM_TIME_STEP_RANK,            "%s.ssm.time_step_rank" },
     { LLM_KV_SSM_GROUP_COUNT,               "%s.ssm.group_count"    },
+    { LLM_KV_SSM_OUTPUT_GATE_SILU,          "%s.ssm.output_gate_silu" },
     { LLM_KV_KDA_HEAD_DIM,                  "%s.kda.head_dim"       },
     { LLM_KV_KDA_SAFE_GATE,                 "%s.kda.safe_gate"      },
     { LLM_KV_KDA_GATE_LOWER_BOUND,          "%s.kda.gate_lower_bound" },

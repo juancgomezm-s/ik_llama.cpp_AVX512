@@ -353,6 +353,7 @@ struct llama_layer {
     struct ggml_tensor * ffn_gate_shexp = nullptr;
     struct ggml_tensor * ffn_down_shexp = nullptr;
     struct ggml_tensor * ffn_up_shexp = nullptr;
+    struct ggml_tensor * ffn_effort_steer = nullptr; // optional reasoning-effort steering vector
     struct ggml_tensor * ffn_latent_down = nullptr;
     struct ggml_tensor * ffn_latent_up = nullptr;
 
@@ -481,6 +482,9 @@ struct llama_layer {
     struct ggml_tensor * engram_k    = nullptr;
     struct ggml_tensor * engram_q    = nullptr;
     struct ggml_tensor * engram_wkv  = nullptr;
+    // engram_q * engram_k, where a file stores their elementwise product (unsloth's ple.* layout);
+    // the score q.k only ever sees the product, so the graph applies it to the query side alone
+    struct ggml_tensor * engram_gate = nullptr;
 
     // long rope factors
     struct ggml_tensor * rope_long  = nullptr;
@@ -578,7 +582,7 @@ struct llama_model {
     struct ggml_tensor * tok_embd = nullptr;
     struct ggml_tensor * type_embd;
     struct ggml_tensor * pos_embd;
-    struct ggml_tensor * tok_norm;
+    struct ggml_tensor * tok_norm = nullptr;
     struct ggml_tensor * tok_norm_b;
 
     struct ggml_tensor * tok_embd_per_layer = nullptr;
@@ -620,6 +624,9 @@ struct llama_model {
     std::vector<uint64_t> engram_offsets;
     std::vector<uint32_t> engram_token_map;
     uint32_t              engram_pad_id = 0;
+    // unsloth's DeepSeek-V4.1 GGUFs: ple.* metadata, one shared per_layer_token_embd table whose
+    // bucket offsets run on across the engram layers, and a fused engram_gate per layer
+    bool                  engram_ple_layout = false;
 
     // qwen4exp: final low-rank hyper-connection mix, plus the n-gram embedding table
     struct ggml_tensor * hc_head_norm = nullptr;
@@ -646,6 +653,18 @@ struct llama_model {
     llama_split_tensor split_output_norm;
 
     std::vector<llama_layer> layers;
+
+    // Optional reasoning-effort steering levels (Raon-1 mini final).
+    std::vector<int32_t>     reasoning_effort_layers;
+    std::vector<std::string> reasoning_effort_names;
+    std::vector<float>       reasoning_effort_alphas;
+    std::string              reasoning_effort_default;
+    float                    reasoning_effort_default_alpha = 0.0f;
+
+    bool has_reasoning_effort_steering() const {
+        return !reasoning_effort_layers.empty() && !reasoning_effort_names.empty() &&
+               reasoning_effort_names.size() == reasoning_effort_alphas.size();
+    }
 
     llama_split_mode split_mode;
     int main_gpu;

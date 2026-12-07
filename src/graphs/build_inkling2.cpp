@@ -6,12 +6,12 @@
 #include <cmath>
 #include <map>
 #include <vector>
+#include <unordered_map>
 
 // Saved sources, each RMS-normalized once: keys [n_embd, n, n_tokens]; values, their transpose, for the loop bank.
 struct inkling_stack {
     std::vector<ggml_tensor *> rows;
     ggml_tensor * keys = nullptr;
-    ggml_tensor * values = nullptr;
 };
 
 static ggml_tensor * inkling_norm(ggml_context * ctx, ggml_tensor * value) {
@@ -34,24 +34,13 @@ static inkling_stack inkling_sources(ggml_context * ctx, const inkling_stack & b
         stack.keys = inkling_append(ctx, stack.keys, blocks.rows[i]);
     }
     inkling_push(ctx, stack, partial);
-    stack.values = ggml_cont(ctx, ggml_transpose(ctx, stack.keys));
     return stack;
 }
 
 static ggml_tensor * inkling_mix(ggml_context * ctx, const inkling_stack & stack, ggml_tensor * partial, ggml_tensor * query) {
     auto keys = partial ? inkling_append(ctx, stack.keys, inkling_norm(ctx, partial)) : stack.keys;
-    auto values = partial || !stack.values ? ggml_cont(ctx, ggml_transpose(ctx, keys)) : stack.values;
-    ggml_tensor * scores;
-    if (keys->ne[2] == 1) {
-        // avoid permute and contiguous by simply swapping the order of the GEMM operands
-        scores = ggml_mul_mat(ctx, keys, query);
-    } else {
-        scores = ggml_mul_mat(ctx, query, keys);
-        scores = ggml_cont(ctx, ggml_transpose(ctx, scores));
-    }
-    auto probs = ggml_soft_max_ext(ctx, scores, nullptr, 1.0f / std::sqrt(float(keys->ne[0])), 0.0f);
-    auto result = ggml_mul_mat(ctx, values, probs);
-    ggml_mul_mat_set_prec(result, GGML_PREC_F32);
+    auto scores = ggml_mul_mat(ctx, query, keys);
+    auto result = ggml_inkling2_mix(ctx, keys, scores, 1.0f / std::sqrt(float(keys->ne[0])));
     return result;
 }
 
@@ -62,9 +51,11 @@ static ggml_tensor * inkling_row(ggml_context * ctx, ggml_tensor * mixed, int in
 
 static ggml_tensor * inkling_control(ggml_context * ctx, ggml_tensor * dest, ggml_tensor * message, ggml_tensor * down,
         ggml_tensor * forget, ggml_tensor * gain, float eps, ggml_cgraph * gf) {
-    auto d = ggml_rms_norm(ctx, dest, eps);
-    auto m = ggml_rms_norm(ctx, message, eps);
-    auto h = ggml_mul_mat(ctx, down, ggml_concat(ctx, d, m, 0));
+    auto dm = ggml_concat(ctx, dest, message, 0);
+    dm = ggml_reshape_2d(ctx, dm, dest->ne[0], 2*dest->ne[1]);
+    dm = ggml_rms_norm(ctx, dm, eps);
+    dm = ggml_reshape_2d(ctx, dm, 2*dest->ne[0], dest->ne[1]);
+    auto h = ggml_mul_mat(ctx, down, dm);
     ggml_mul_mat_set_prec(h, GGML_PREC_F32);
     auto f = ggml_mul_mat(ctx, forget, h);
     auto g = ggml_mul_mat(ctx, gain, h);
@@ -91,13 +82,22 @@ static ggml_tensor * inkling_conv(llm_build_context & llm, ggml_cgraph * gf, int
         return ggml_view_2d(ctx, state, history, channels, history * sizeof(float),
                 seq * state->nb[1] + (size_t) channel_offset * history * sizeof(float));
     };
+    const int sequences = batch.n_seq_id ? batch.n_seq_id[0] : 1;
+    const int seq_id0   = batch.seq_id ? batch.seq_id[0][0] : batch.all_seq_id;
+    if (sequences == 1 && seq_id0 == 0 && llm.kv_self.ckpt.conv_offset < 0) { // && delta == nullptr) {
+        bool first_token = batch.pos && batch.pos[0] == 0;
+        auto sview = state_view(seq_id0);
+        auto result = ggml_ssm_conv_ink2(ctx, sview, x, weight, delta, 1.0f / std::sqrt(float((delta ? 2 : 1) * kernel + 1)));
+        llm.cb(result, "conv", il);
+        if (first_token) result->op_params[1] = 1;
+        return result;
+    }
     auto past = state_view(batch.seq_id ? batch.seq_id[0][0] : batch.all_seq_id);
     if (batch.pos && batch.pos[0] == 0) {
         past = ggml_fill(ctx, past, 0.0f);
     }
-    auto window = ggml_concat(ctx, past, ggml_cont(ctx, ggml_transpose(ctx, x)), 0);
+    auto window = llm.build_conv_window(gf, past, x, il, channel_offset);
     auto tail = ggml_view_2d(ctx, window, history, channels, window->nb[1], tokens * window->nb[0]);
-    const int sequences = batch.n_seq_id ? batch.n_seq_id[0] : 1;
     for (int i = 0; i < sequences; ++i) {
         const llama_seq_id seq = batch.seq_id ? batch.seq_id[0][i] : batch.all_seq_id;
         ggml_build_forward_expand(gf, ggml_cpy(ctx, tail, state_view(seq)));
@@ -106,22 +106,10 @@ static ggml_tensor * inkling_conv(llm_build_context & llm, ggml_cgraph * gf, int
     ggml_tensor * sum = nullptr;
     if (!delta) {
         sum = ggml_ssm_conv_m2(ctx, window, weight);
+        llm.cb(sum, "ssm_conv", il);
     } else {
-        const int heads = llm.hparams.n_head_kv(il);
-        const int width = channels / heads;
-        delta = ggml_reshape_3d(ctx, delta, kernel, heads, tokens);
-        auto columns = ggml_cont(ctx, ggml_transpose(ctx, window));
-        for (int lag = 0; lag < kernel; ++lag) {
-            const int tap = history - lag;
-            auto samples = ggml_view_3d(ctx, columns, width, heads, tokens, columns->nb[0] * width, columns->nb[1], tap * columns->nb[1]);
-            auto base = ggml_view_2d(ctx, weight, 1, channels, weight->nb[1], tap * weight->nb[0]);
-            base = ggml_reshape_2d(ctx, ggml_cont(ctx, base), width, heads);
-            auto changes = ggml_view_3d(ctx, delta, 1, heads, tokens, delta->nb[1], delta->nb[2], lag * delta->nb[0]);
-            auto taps = ggml_add(ctx, ggml_repeat(ctx, base, samples), changes);
-            auto product = ggml_mul(ctx, taps, samples);
-            sum = sum ? ggml_add(ctx, sum, product) : product;
-        }
-        sum = ggml_reshape_2d(ctx, sum, channels, tokens);
+        sum = ggml_ssm_conv(ctx, window, delta, weight, nullptr, nullptr);
+        llm.cb(sum, "ssm_conv_delta", il);
     }
     return ggml_scale(ctx, ggml_add(ctx, sum, x), 1.0f / std::sqrt(float((delta ? 2 : 1) * kernel + 1)));
 }
@@ -132,11 +120,6 @@ static ggml_tensor * inkling_clip(ggml_context * ctx, ggml_tensor * x, ggml_tens
     }
     float scale = 1.0f, eps = 1e-6f, min = 0.0f, max = 1.0f;
     return ggml_inkling2_clip(ctx, x, scale, eps, limit, min, max);
-    //auto length = ggml_sqrt(ctx, ggml_sum_rows(ctx, ggml_sqr(ctx, x)));
-    //length = ggml_scale_bias(ctx, length, 1.0f, 1e-6f);
-    //auto factor = ggml_div(ctx, ggml_fill(ctx, length, limit), length);
-    //auto flat = ggml_reshape_1d(ctx, factor, ggml_nelements(factor));
-    //return ggml_mul(ctx, x, ggml_reshape(ctx, ggml_clamp(ctx, flat, 0.0f, 1.0f), factor));
 }
 
 struct inkling_shared {
@@ -222,7 +205,6 @@ static ggml_tensor * inkling_attention(llm_build_context & llm, ggml_cgraph * gf
     sinks = ggml_reshape_3d(ctx, sinks, 1, heads, tokens);
     auto rs = ggml_concat(ctx, r, sinks, 0);
     rs = ggml_pad(ctx, rs, rel_bias->ne[0] - rs->ne[0], 0, 0, 0);
-    auto table = ggml_mul_mat(ctx, rel_bias, rs);
     auto & zero = shared.zero[heads];
     if (!zero) {
         zero = ggml_fill(ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, heads), 0.0f);
@@ -234,7 +216,7 @@ static ggml_tensor * inkling_attention(llm_build_context & llm, ggml_cgraph * gf
         auto values = ggml_view_3d(ctx, v_cache, dv, count, kv_heads, row, ggml_row_size(v_cache->type, dv), offset * row);
         auto pos_k = compact ? llm.lctx.inp_pos_k_swa : llm.lctx.inp_pos_k;
         result = ggml_flash_attn_ext(ctx, q, keys, values, mask, scale, 0.0f, 0.0f);
-        ggml_flash_attn_ext_add_rel_bias(result, table, llm.lctx.inp_pos_q, pos_k);
+        ggml_flash_attn_ext_add_rel_bias(result, rel_bias, rs, llm.lctx.inp_pos_q, pos_k);
         ggml_flash_attn_ext_add_sinks(result, zero);
         const int n_swa = hp.swa_layers[il] ? hp.n_swa : 0;
         if (n_swa > 0 && !kv.cells_disordered && llm.cparams.n_seq_max == 1) {
@@ -245,6 +227,7 @@ static ggml_tensor * inkling_attention(llm_build_context & llm, ggml_cgraph * gf
         auto kq = ggml_mul_mat(ctx, keys, q);
         ggml_mul_mat_set_prec(kq, GGML_PREC_F32);
         kq = ggml_scale(ctx, kq, scale);
+        auto table = ggml_mul_mat(ctx, rel_bias, rs);
         auto indices = compact ? llm.lctx.inp_rel_pos_swa : llm.lctx.inp_rel_pos;
         auto bias = ggml_get_rows(ctx, ggml_cont(ctx, ggml_transpose(ctx, table)), indices);
         bias = ggml_cont(ctx, ggml_permute(ctx, bias, 2, 0, 1, 3));
@@ -257,6 +240,9 @@ static ggml_tensor * inkling_attention(llm_build_context & llm, ggml_cgraph * gf
     }
     if (v_hadamard > 0) {
         result = ggml_hadamard(ctx, result, v_hadamard);
+    }
+    if (!llm.cparams.offload_kqv) {
+        ggml_backend_sched_set_tensor_backend(llm.lctx.sched, result, llm.lctx.backend_cpu);
     }
     result = ggml_reshape_2d(ctx, result, dv * heads, tokens);
     llm.cb(result, "kqv_merged_cont", il);
@@ -293,6 +279,13 @@ ggml_cgraph * llm_build_context::build_inkling2_loop() {
         lctx.inp_rel_pos = has_full || !compact ? input(full_width->ne[0], n_tokens, "inp_rel_pos") : nullptr;
         lctx.inp_rel_pos_swa = compact ? input(swa_mask->ne[0], n_tokens, "inp_rel_pos_swa") : nullptr;
     }
+
+    auto make_tensor = [ctx0 = this->ctx0] (ggml_tensor * t) {
+        auto tnew = ggml_view_3d(ctx0, t, t->ne[0], t->ne[1], t->ne[2], t->nb[1], t->nb[2], 0);
+        tnew->buffer = t->buffer;
+        ggml_set_name(tnew, t->name); // LoRA and imatrix find the weight by its name
+        return tnew;
+    };
 
     auto inp_out_ids = n_tokens > 1 ? build_inp_out_ids() : nullptr;
     auto x = llm_build_inp_embd(ctx0, lctx, hparams, batch, model.tok_embd, cb);
@@ -358,27 +351,56 @@ ggml_cgraph * llm_build_context::build_inkling2_loop() {
             residual = ggml_add(ctx0, x, residual);
         }
 
+        auto ffn_up_gate_exps = layer.ffn_up_gate_exps;
+        auto ffn_down_exps    = layer.ffn_down_exps;
+        if (ip >= hparams.loop_start && ip < hparams.loop_end && ip != il) {
+            if (ggml_backend_buffer_is_host(ffn_up_gate_exps->buffer)) {
+                ffn_up_gate_exps = make_tensor(ffn_up_gate_exps);
+            }
+            if (ggml_backend_buffer_is_host(ffn_down_exps->buffer)) {
+                ffn_down_exps = make_tensor(ffn_down_exps);
+            }
+        }
+
         auto ffn_input = inkling_row(ctx0, inkling_mix(ctx0, blocks, residual, layer.ffn_res_query), 0);
         ffn_input = ggml_fused_rms_norm(ctx0, blend(ffn_input, 3), layer.ffn_norm, norm_rms_eps);
         auto ffn = llm_build_moe_ffn(ctx0, lctx, ffn_input, layer.ffn_gate_inp,
-                nullptr, nullptr, layer.ffn_down_exps, layer.ffn_exp_probs_b,
+                nullptr, nullptr, ffn_down_exps, layer.ffn_exp_probs_b,
                 n_expert, n_expert_used < n_expert ? hparams.n_expert_used_layer(il) : n_expert_used, LLM_FFN_SITU, true, true, hparams.expert_weights_scale,
-                LLM_EXPERT_GATING_FUNC_SIGMOID, cb, il, gf, false, layer.ffn_up_gate_exps);
+                LLM_EXPERT_GATING_FUNC_SIGMOID, cb, il, gf, false, ffn_up_gate_exps);
         const int offset = (hparams.n_embd_k_gqa(il) + hparams.n_embd_v_gqa(il) + hparams.n_embd);
         x = ggml_add(ctx0, residual, inkling_conv(*this, gf, il, ffn, offset, layer.ffn_post_conv));
         x = lctx.cvec.apply_to(ctx0, x, il);
-        cb(x, "l_out", il);
+        if (!(lctx.dflash.capture && il == n_layer - 1)) {
+            cb(x, "l_out", il);
+        }
     }
 
-    if (n_outputs == 0 && !cparams.embeddings) {
+    const bool skip_head = n_outputs == 0 && !cparams.embeddings;
+    if (skip_head && !lctx.dflash.capture) {
         ggml_build_forward_expand(gf, x);
         return gf;
     }
     x = inkling_row(ctx0, inkling_mix(ctx0, blocks, x, model.output_res_query), 0);
+    auto norm = model.output_norm;
+    if (lctx.dflash.capture) {
+        x = ggml_fused_rms_norm(ctx0, x, norm, norm_rms_eps);
+        cb(x, "l_out", n_layer - 1);
+        ggml_build_forward_expand(gf, x);
+        if (skip_head) {
+            return gf;
+        }
+        norm = nullptr;
+    }
     if (inp_out_ids) {
         x = ggml_get_rows(ctx0, x, inp_out_ids);
+    } else if (lctx.dflash.capture) {
+        x = ggml_view_tensor(ctx0, x);
     }
-    auto logits = build_output(lctx, ctx0, x, model.output, model.output_norm, cb, true);
+    if (lctx.dflash.capture) {
+        cb(x, "result_norm", -1);
+    }
+    auto logits = build_output(lctx, ctx0, x, model.output, norm, cb, true);
     const float cap = hparams.f_final_logit_softcapping;
     logits = ggml_softcap(ctx0, logits, 1.0f / cap, cap);
     cb(logits, "result_output", -1);
